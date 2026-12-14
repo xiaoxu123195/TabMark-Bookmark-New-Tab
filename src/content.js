@@ -120,13 +120,15 @@
         }
       }
 
-      // 如果没有找到有效的文件夹，回退到根书签文件夹(id='1')
+      // 如果没有找到有效的文件夹，回退到书签栏
       if (!folderToShow) {
         try {
+          // findBookmarksBarNode 来自 bookmarks-bar.js
+          const bookmarksBar = findBookmarksBarNode(bookmarks && bookmarks[0] && bookmarks[0].children);
           // 通过消息传递获取根文件夹信息
-          const response = await chrome.runtime.sendMessage({ 
-            action: 'getBookmarkFolder', 
-            folderId: '1' 
+          const response = await chrome.runtime.sendMessage({
+            action: 'getBookmarkFolder',
+            folderId: bookmarksBar ? bookmarksBar.id : '1'
           });
           
           if (response.success && response.folder) {

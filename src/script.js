@@ -965,17 +965,23 @@ const bookmarksCache = {
 function updateBookmarkCards() {
   const bookmarksList = document.getElementById('bookmarks-list');
   const defaultBookmarkId = localStorage.getItem('defaultBookmarkId');
-  const parentId = defaultBookmarkId || bookmarksList.dataset.parentId || '1';
+  const knownParentId = defaultBookmarkId || bookmarksList.dataset.parentId;
 
-  chrome.bookmarks.getChildren(parentId, function (bookmarks) {
-    displayBookmarks({ id: parentId, children: bookmarks });
+  (knownParentId ? Promise.resolve(knownParentId) : getBookmarksBarId()).then(parentId => {
+    chrome.bookmarks.getChildren(parentId, function (bookmarks) {
+      // 查书签栏 id 多等了一步，这期间启动流程可能已经显示了上次或默认的文件夹，不再用书签栏覆盖
+      if (!knownParentId && bookmarksList.dataset.parentId) {
+        return;
+      }
+      displayBookmarks({ id: parentId, children: bookmarks });
 
-    // 在显示书签后更新默认书签指示器
-    updateDefaultBookmarkIndicator();
-    updateSidebarDefaultBookmarkIndicator();
+      // 在显示书签后更新默认书签指示器
+      updateDefaultBookmarkIndicator();
+      updateSidebarDefaultBookmarkIndicator();
 
-    // 更新 bookmarks-list 的 data-parent-id
-    bookmarksList.dataset.parentId = parentId;
+      // 更新 bookmarks-list 的 data-parent-id
+      bookmarksList.dataset.parentId = parentId;
+    });
   });
 }
 
@@ -1295,9 +1301,10 @@ async function waitForFirstCategory(attemptsLeft = 5) {
     }
 
     // 4. 兜底方案：使用书签栏根目录
-    await updateBookmarksDisplay('1');
-    updateFolderName('1');
-    selectSidebarFolder('1');
+    const barId = await getBookmarksBarId();
+    await updateBookmarksDisplay(barId);
+    updateFolderName(barId);
+    selectSidebarFolder(barId);
     // 显示内容
     bookmarksContainer.style.opacity = '1';
 
@@ -1307,9 +1314,10 @@ async function waitForFirstCategory(attemptsLeft = 5) {
       setTimeout(() => waitForFirstCategory(attemptsLeft - 1), 1000);
     } else {
       // 重试次数用完，使用根目录
-      await updateBookmarksDisplay('1');
-      updateFolderName('1');
-      selectSidebarFolder('1');
+      const barId = await getBookmarksBarId();
+      await updateBookmarksDisplay(barId);
+      updateFolderName(barId);
+      selectSidebarFolder(barId);
       // 显示内容
       const bookmarksContainer = document.querySelector('.bookmarks-container');
       if (bookmarksContainer) {
@@ -1381,8 +1389,8 @@ async function initDefaultFoldersTabs() {
     // 切换到选中的文件夹
     await switchToFolder(folderToActivate);
   } else {
-    // 当没有默认文件夹时，切换到根文件夹或其他指定文件夹
-    await switchToFolder('1'); // '1' 是根文件夹的 ID
+    // 当没有默认文件夹时，切换到书签栏
+    await switchToFolder(await getBookmarksBarId());
   }
 
   // 重新初始化滚轮切换功能
@@ -1548,10 +1556,11 @@ async function switchToFolder(folderId) {
     
   } catch (error) {
     console.error('Error switching folder:', error);
-    // 错误时回退到根目录
-    await updateBookmarksDisplay('1');
-    updateFolderName('1');
-    selectSidebarFolder('1');
+    // 错误时回退到书签栏
+    const barId = await getBookmarksBarId();
+    await updateBookmarksDisplay(barId);
+    updateFolderName(barId);
+    selectSidebarFolder(barId);
   }
 }
 
@@ -1563,6 +1572,7 @@ function updateBookmarksDisplay(parentId, movedItemId, newIndex) {
       // 如果有缓存且不是移动操作，直接使用缓存数据
       console.log('Using cached bookmarks for:', parentId);
       displayBookmarks({ id: parentId, children: cached.bookmarks });
+      updateFolderName(parentId);
       resolve();
       return;
     }
@@ -1595,27 +1605,10 @@ function updateBookmarksDisplay(parentId, movedItemId, newIndex) {
   });
 }
 
-// 获取书栏的本地化名称
-function getBookmarksBarName() {
-  return new Promise((resolve) => {
-    chrome.bookmarks.getTree(function(tree) {
-      if (tree && tree[0] && tree[0].children) {
-        const bookmarksBar = tree[0].children.find(child => child.id === '1');
-        if (bookmarksBar) {
-          resolve(bookmarksBar.title);
-        } else {
-          resolve('Bookmarks Bar'); // 默认英文名称
-        }
-      } else {
-        resolve('Bookmarks Bar'); // 默认英文名称
-      }
-    });
-  });
-}
-
+// 返回从顶层到 bookmarkId 的文件夹链 [{ id, title }]
 function getBookmarkPath(bookmarkId) {
   return new Promise((resolve, reject) => {
-    getBookmarksBarName().then(bookmarksBarName => {
+    getBookmarksBarNode().then(bookmarksBar => {
       function getParentRecursive(id, path = []) {
         chrome.bookmarks.get(id, function(results) {
           if (chrome.runtime.lastError) {
@@ -1623,13 +1616,13 @@ function getBookmarkPath(bookmarkId) {
             return;
           }
           if (results && results[0]) {
-            path.unshift(results[0].title);
+            path.unshift({ id: results[0].id, title: results[0].title });
             if (results[0].parentId && results[0].parentId !== '0') {
               getParentRecursive(results[0].parentId, path);
             } else {
-              // 确保书签栏名称总是作为第一个元素
-              if (path[0] !== bookmarksBarName) {
-                path.unshift(bookmarksBarName);
+              // 确保书签栏总是作为第一个元素
+              if (bookmarksBar && path[0].id !== bookmarksBar.id) {
+                path.unshift({ id: bookmarksBar.id, title: bookmarksBar.title });
               }
               resolve(path);
             }
@@ -1657,19 +1650,24 @@ function updateFolderName(bookmarkId) {
   }
 
   // 尝试获取书签路径
-  getBookmarkPath(bookmarkId).then(pathArray => {
-    let breadcrumbHtml = '';
-    let currentPath = '';
+  getBookmarkPath(bookmarkId).then(pathNodes => {
+    const fragment = document.createDocumentFragment();
 
-    pathArray.forEach((part, index) => {
-      currentPath += (index > 0 ? ' > ' : '') + part;
-      breadcrumbHtml += `<span class="breadcrumb-item" data-path="${currentPath}">${getLocalizedMessage(part)}</span>`;
-      if (index < pathArray.length - 1) {
-        breadcrumbHtml += '<span class="breadcrumb-separator">&gt;</span>';
+    pathNodes.forEach((node, index) => {
+      const item = document.createElement('span');
+      item.className = 'breadcrumb-item';
+      item.dataset.id = node.id;
+      item.textContent = getLocalizedMessage(node.title);
+      fragment.appendChild(item);
+      if (index < pathNodes.length - 1) {
+        const separator = document.createElement('span');
+        separator.className = 'breadcrumb-separator';
+        separator.textContent = '>';
+        fragment.appendChild(separator);
       }
     });
 
-    folderNameElement.innerHTML = breadcrumbHtml;
+    folderNameElement.replaceChildren(fragment);
     addBreadcrumbClickListeners();
   }).catch(error => {
     console.warn('Error updating folder name:', error);
@@ -1682,49 +1680,11 @@ function addBreadcrumbClickListeners() {
   const breadcrumbItems = document.querySelectorAll('.breadcrumb-item');
   breadcrumbItems.forEach(item => {
     item.addEventListener('click', function () {
-      const path = this.dataset.path;
-      navigateToPath(path);
+      const folderId = this.dataset.id;
+      updateBookmarksDisplay(folderId);
+      selectSidebarFolder(folderId);
+      revealSidebarFolder(folderId);
     });
-  });
-}
-
-function navigateToPath(path) {
-  const pathParts = path.split(' > ');
-  
-  // 获取书签栏的名称
-  getBookmarksBarName().then(bookmarksBarName => {
-    let currentId = '1'; // 默认从根目录开始
-    let startIndex = 0;
-
-    // 如果路径不是从书签栏开始，我们需要找到正确的起始点
-    if (pathParts[0] !== bookmarksBarName) {
-      chrome.bookmarks.search({title: pathParts[0]}, function(results) {
-        if (results.length > 0) {
-          currentId = results[0].id;
-        }
-        navigateRecursive(startIndex);
-      });
-    } else {
-      startIndex = 1; // 如果从书签栏开始，跳过第一个元素
-      navigateRecursive(startIndex);
-    }
-
-    function navigateRecursive(index) {
-      if (index >= pathParts.length) {
-        updateBookmarksDisplay(currentId);
-        return;
-      }
-
-      chrome.bookmarks.getChildren(currentId, function(children) {
-        const matchingChild = children.find(child => child.title === pathParts[index]);
-        if (matchingChild) {
-          currentId = matchingChild.id;
-          navigateRecursive(index + 1);
-        } else {
-          updateBookmarksDisplay(currentId);
-        }
-      });
-    }
   });
 }
 
@@ -3063,7 +3023,7 @@ function highlightBookmark(itemId) {
 }
 
 // 修改 displayBookmarkCategories 函数，添加清理逻辑
-function displayBookmarkCategories(bookmarkNodes, level, parentUl, parentId) {
+function displayBookmarkCategories(bookmarkNodes, level, parentUl, parentId, expandedState) {
   const categoriesList = parentUl || document.getElementById('categories-list');
 
   // 如果是根级调用，先清空现有内容
@@ -3071,9 +3031,9 @@ function displayBookmarkCategories(bookmarkNodes, level, parentUl, parentId) {
     categoriesList.innerHTML = '';
   }
 
-  if (parentId === '1') {
-    categoriesList.style.display = 'block';
-  }
+  expandedState = expandedState || loadSidebarExpandedState();
+  // 用户没手动展开或折叠过的文件夹，只有书签栏默认展开
+  const bookmarksBar = level === 0 ? findBookmarksBarNode(bookmarkNodes) : null;
 
   bookmarkNodes.forEach(function (bookmark) {
     if (bookmark.children && bookmark.children.length > 0) {
@@ -3102,16 +3062,15 @@ function displayBookmarkCategories(bookmarkNodes, level, parentUl, parentId) {
 
       let sublist = document.createElement('ul');
       sublist.className = 'pl-4 space-y-2';
-      sublist.style.display = 'none';
+      const savedExpanded = expandedState[bookmark.id];
+      setSidebarFolderExpanded(li, sublist, savedExpanded !== undefined ? savedExpanded : bookmark === bookmarksBar);
 
       li.addEventListener('click', function (event) {
         event.stopPropagation();
         if (hasSubfolders) {
           let isExpanded = sublist.style.display === 'block';
-          sublist.style.display = isExpanded ? 'none' : 'block';
-          if (arrowIcon) {
-            arrowIcon.innerHTML = isExpanded ? ICONS.chevron_right : ICONS.expand_less;
-          }
+          setSidebarFolderExpanded(li, sublist, !isExpanded);
+          saveSidebarExpandedState(bookmark.id, !isExpanded);
         }
 
         document.querySelectorAll('#categories-list li').forEach(function (item) {
@@ -3126,11 +3085,65 @@ function displayBookmarkCategories(bookmarkNodes, level, parentUl, parentId) {
       categoriesList.appendChild(li);
       categoriesList.appendChild(sublist);
 
-      displayBookmarkCategories(bookmark.children, level + 1, sublist, bookmark.id);
+      displayBookmarkCategories(bookmark.children, level + 1, sublist, bookmark.id, expandedState);
     }
   });
 
+  // 侧栏整棵重画后，重新选中并露出当前显示的文件夹
+  if (!parentUl) {
+    const bookmarksList = document.getElementById('bookmarks-list');
+    if (bookmarksList && bookmarksList.dataset.parentId) {
+      selectSidebarFolder(bookmarksList.dataset.parentId);
+    }
+  }
+
   setupSortable();
+}
+
+// 侧栏文件夹的展开状态：{ 文件夹 id: true/false }，只记用户手动点过的
+const SIDEBAR_EXPANDED_KEY = 'sidebarExpandedFolders';
+
+function loadSidebarExpandedState() {
+  try {
+    return JSON.parse(localStorage.getItem(SIDEBAR_EXPANDED_KEY)) || {};
+  } catch (e) {
+    console.warn('loadSidebarExpandedState() --> parse error:', e);
+    return {};
+  }
+}
+
+function saveSidebarExpandedState(folderId, expanded) {
+  const state = loadSidebarExpandedState();
+  state[folderId] = expanded;
+  localStorage.setItem(SIDEBAR_EXPANDED_KEY, JSON.stringify(state));
+}
+
+// 子文件夹列表是文件夹 li 后面的兄弟 ul，不在 li 里面
+function setSidebarFolderExpanded(folderLi, sublist, expanded) {
+  sublist.style.display = expanded ? 'block' : 'none';
+  const arrowIcon = folderLi.querySelector('.material-icons.ml-auto');
+  if (arrowIcon) {
+    arrowIcon.innerHTML = expanded ? ICONS.expand_less : ICONS.chevron_right;
+  }
+}
+
+// 展开 folderId 的上级文件夹，让它在侧栏里露出来；不写入保存的展开状态。
+// keepSaved 为 true 时，用户手动展开或折叠过的上级保持原样。
+function revealSidebarFolder(folderId, keepSaved) {
+  const target = document.querySelector(`#categories-list li[data-id="${folderId}"]`);
+  if (!target) {
+    return;
+  }
+  const saved = keepSaved ? loadSidebarExpandedState() : {};
+  let list = target.parentElement;
+  while (list && list.id !== 'categories-list') {
+    const folderLi = list.previousElementSibling;
+    if (folderLi && folderLi.classList.contains('folder-item') && saved[folderLi.dataset.id] === undefined) {
+      setSidebarFolderExpanded(folderLi, list, true);
+    }
+    list = list.parentElement;
+  }
+  target.scrollIntoView({ block: 'nearest' });
 }
 
 // 添加一个获取文件夹内书签数量的函数
@@ -3256,9 +3269,10 @@ async function createMenuItems(menu) {
       if (currentBookmarkFolder) {
         const folderId = currentBookmarkFolder.dataset.id;
         const folderTitle = currentBookmarkFolder.querySelector('.card-title').textContent;
-        const parentId = currentBookmarkFolder.dataset.parentId || '1';
-        
+        const knownParentId = currentBookmarkFolder.dataset.parentId;
+
         showConfirmDialog(chrome.i18n.getMessage("confirmDeleteFolder", [`<strong>${folderTitle}</strong>`]), async () => {
+          const parentId = knownParentId || await getBookmarksBarId();
           try {
             await chrome.bookmarks.removeTree(folderId);
             
@@ -3658,6 +3672,7 @@ function selectSidebarFolder(folderId) {
       folder.classList.add('bg-emerald-500');
     }
   });
+  revealSidebarFolder(folderId, true);
 }
 
 // 确在 DOMContentLoaded 事件初始化上文菜单

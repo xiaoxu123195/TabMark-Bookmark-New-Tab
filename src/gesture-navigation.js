@@ -38,7 +38,8 @@ function navigateToParent(currentFolderId, updateDisplay) {
       console.log('[Navigation] Navigating to parent folder:', parentId);
       
       if (parentId === "0") {
-        updateDisplay("1").finally(() => {
+        // 已在顶层文件夹：是书签栏就不动，否则回到书签栏（getBookmarksBarId 来自 bookmarks-bar.js）
+        getBookmarksBarId().then(barId => (barId === currentFolderId ? undefined : updateDisplay(barId))).finally(() => {
           setTimeout(() => {
             isNavigating = false;
             // 重置所有导航标志
